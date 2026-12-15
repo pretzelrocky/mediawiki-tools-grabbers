@@ -13,6 +13,7 @@
 use MediaWiki\Content\ContentHandler;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Page\PageIdentity;
+use MediaWiki\Revision\ArchivedRevisionLookup;
 use MediaWiki\Revision\MutableRevisionRecord;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Revision\RevisionStore;
@@ -20,6 +21,7 @@ use MediaWiki\Revision\SlotRecord;
 use MediaWiki\Storage\NameTableStore;
 use MediaWiki\Storage\SqlBlobStore;
 use MediaWiki\Title\Title;
+use MediaWiki\User\ActorNormalization;
 
 require_once 'ExternalWikiGrabber.php';
 
@@ -74,6 +76,16 @@ abstract class TextGrabber extends ExternalWikiGrabber {
 	 */
 	protected $slotRoleStore = null;
 
+	/**
+	 * @var ActorNormalization
+	 */
+	protected $actorNormalization = null;
+
+	/**
+	 * @var ArchivedRevisionLookup
+	 */
+	protected $archivedRevisionLookup = null;
+
 	public function __construct() {
 		parent::__construct();
 		$this->addOption( 'enddate', 'End point (20121222142317, 2012-12-22T14:23:17, etc); defaults to current timestamp. May leave pages in inconsistent state if page moves are involved', false, true );
@@ -96,6 +108,8 @@ abstract class TextGrabber extends ExternalWikiGrabber {
 		$this->blobStore = $services->getBlobStore();
 		$this->contentModelStore = $services->getContentModelStore();
 		$this->slotRoleStore = $services->getSlotRoleStore();
+		$this->actorNormalization = $services->getActorNormalization();
+		$this->archivedRevisionLookup = $services->getArchivedRevisionLookup();
 
 		$this->revTempCommentTable = $this->dbw->tableExists( 'revision_comment_temp', __METHOD__ );
 	}
@@ -171,33 +185,34 @@ abstract class TextGrabber extends ExternalWikiGrabber {
 			$rev->setParentId( $revision['parentid'] );
 		}
 
-		$arRow = $this->dbw->selectRow(
-			'archive',
-			'*',
-			[ 'ar_rev_id' => $revid ],
-			__METHOD__
-		);
-		$actorNormalization = MediaWikiServices::getInstance()->getActorNormalization();
-		if ( $arRow &&
-			$arRow->ar_timestamp === $rev->getTimestamp() &&
-			$arRow->ar_sha1 === $rev->getSha1() &&
-			(int)$arRow->ar_actor === $actorNormalization->findActorId( $rev->getUser(), $this->dbw )
-		) {
-			# Already in database
-			$this->output( "Archived revision $revid is already in the database, deleting it.\n" );
-			$this->dbw->delete(
-				'slots',
-				[ 'slot_revision_id' => $revid ],
-				__METHOD__
-			);
-			$this->dbw->delete(
-				'archive',
-				[ 'ar_rev_id' => $revid ],
-				__METHOD__
-			);
-		} elseif ( $arRow ) {
-			$this->output( sprintf( "Archived: %s, %s, %s\n", $arRow->ar_timestamp, $arRow->ar_sha1, $arRow->ar_actor ) );
-			$this->output( sprintf( "New: %s, %s, %s\n", $rev->getTimestamp(), $rev->getSha1(), $actorNormalization->findActorId( $rev->getUser(), $this->dbw ) ) );
+		$arRev = $this->archivedRevisionLookup->getArchivedRevisionRecord( null, $revid );
+
+		if ( $arRev ) {
+			$arSha = $arRev->getSha1();
+			$revSha = $rev->getSha1();
+			$arActor = $this->actorNormalization->findActorId( $arRev->getUser(), $this->dbw );
+			$revActor = $this->actorNormalization->findActorId( $rev->getUser(), $this->dbw );
+
+			if ( $arRev->getTimestamp() === $rev->getTimestamp() &&
+				$arSha === $rev->getSha1() &&
+				$arActor === $revActor
+			) {
+				# Already in database
+				$this->output( "Archived revision $revid is already in the database, deleting it.\n" );
+				$this->dbw->delete(
+					'slots',
+					[ 'slot_revision_id' => $revid ],
+					__METHOD__
+				);
+				$this->dbw->delete(
+					'archive',
+					[ 'ar_rev_id' => $revid ],
+					__METHOD__
+				);
+			} else {
+				$this->output( sprintf( "Archived: %s, %s, %s\n", $arRev->getTimestamp(), $arSha, $arActor ) );
+				$this->output( sprintf( "New: %s, %s, %s\n", $rev->getTimestamp(), $revSha, $revActor ) );
+			}
 		}
 		$this->revisionStore->insertRevisionOn( $rev, $this->dbw );
 
@@ -271,10 +286,13 @@ abstract class TextGrabber extends ExternalWikiGrabber {
 			'ar_rev_id' => $revisionId,
 			'ar_deleted' => $revdeleted,
 			'ar_len' => strlen( $text ),
-			'ar_sha1' => SlotRecord::base36Sha1( $text ),
 			#'ar_page_id' => NULL, # Not required and unreliable from api
 			'ar_parent_id' => $parentID,
 		] + $commentFields;
+
+		if ( version_compare( MW_VERSION, '1.46', '<' ) ) {
+			$e['ar_sha1'] = SlotRecord::base36Sha1( $text );
+		}
 
 		# Create content object
 		$content = ContentHandler::makeContent( $text, null, $revision['contentmodel'], $revision['contentformat'] ?? null );
@@ -449,16 +467,11 @@ abstract class TextGrabber extends ExternalWikiGrabber {
 	function archiveAndDeletePage( $pageID, $ns, $title ) {
 		# Get and insert revision data
 		# Most of this stuff comes from WikiPage::archiveRevisions()
-		$revQuery = $this->revisionStore->getQueryInfo();
-
-		$result = $this->dbw->select(
-			$revQuery['tables'],
-			$revQuery['fields'],
-			[ 'rev_page' => $pageID ],
-			__METHOD__,
-			[],
-			$revQuery['joins']
-		);
+		$result = $this->revisionStore->newSelectQueryBuilder( $this->dbw )
+			->where( [ 'rev_page' => $pageID ] )
+			->caller( __METHOD__ )
+			->joinComment()
+			->fetchResultSet();
 
 		$revids = [];
 
@@ -475,7 +488,10 @@ abstract class TextGrabber extends ExternalWikiGrabber {
 			$insertFields['ar_deleted'] = $row->rev_deleted;
 			$insertFields['ar_len'] = $row->rev_len;
 			$insertFields['ar_parent_id'] = $row->rev_parent_id;
-			$insertFields['ar_sha1'] = $row->rev_sha1;
+
+			if ( version_compare( MW_VERSION, '1.46', '<' ) ) {
+				$insertFields['ar_sha1'] = $row->rev_sha1;
+			}
 
 			$comment = $this->commentStore->getComment( 'rev_comment', $row );
 			$insertFields = array_merge(
